@@ -8,9 +8,15 @@ use ruzstd::StreamingDecoder;
 use tar::{Archive, EntryType};
 
 #[derive(Debug)]
+pub enum Entry {
+    File(Vec<u8>),
+    Symlink(String),
+}
+
+#[derive(Debug)]
 pub struct Ipk {
     pub control: Vec<u8>,
-    pub data: Vec<(String, Vec<u8>)>,
+    pub data: Vec<(String, Entry)>,
 }
 
 fn members(path: &Path) -> Result<(Vec<u8>, String, Vec<u8>, String), String> {
@@ -107,16 +113,23 @@ pub fn validate_relocate_path(raw: &Path, app_id: &str) -> Result<Option<PathBuf
             }
         }
     }
-    if parts.is_empty() || parts.iter().all(|part| part == "opt" || part == "apps") {
+    let bare = parts.is_empty()
+        || matches!(parts.as_slice(), [p] if p == "usr" || p == "opt")
+        || matches!(parts.as_slice(), [p, q] if (p == "usr" || p == "opt") && q == "apps");
+    if bare {
         return Ok(None);
     }
-    if parts.len() < 3 || parts[0] != "opt" || parts[1] != "apps" || parts[2] != app_id {
+    if parts.len() < 3
+        || !matches!(parts[0].as_str(), "usr" | "opt")
+        || parts[1] != "apps"
+        || parts[2] != app_id
+    {
         return Err(format!("path outside {app_id} bundle: {}", path.display()));
     }
     Ok(Some(parts[3..].iter().collect()))
 }
 
-fn read_data(bytes: &[u8], name: &str, app_id: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+fn read_data(bytes: &[u8], name: &str, app_id: &str) -> Result<Vec<(String, Entry)>, String> {
     let mut archive = Archive::new(decoder(bytes, name)?);
     let mut files = Vec::new();
     for entry in archive.entries().map_err(|e| format!("data tar: {e}"))? {
@@ -138,37 +151,32 @@ fn read_data(bytes: &[u8], name: &str, app_id: &str) -> Result<Vec<(String, Vec<
         if kind.is_dir() {
             continue;
         }
+        let relative = relative.to_string_lossy().replace('\\', "/");
         if kind.is_file() {
             let mut reader = entry;
             let mut contents = Vec::new();
             reader
                 .read_to_end(&mut contents)
                 .map_err(|e| format!("read data: {e}"))?;
-            files.push((relative.to_string_lossy().replace('\\', "/"), contents));
+            files.push((relative, Entry::File(contents)));
             continue;
         }
         if kind.is_symlink() {
-            let mut reader = entry;
-            let mut target = Vec::new();
-            reader
-                .read_to_end(&mut target)
-                .map_err(|e| format!("read symlink: {e}"))?;
-            let target = String::from_utf8(target).map_err(|e| format!("symlink target: {e}"))?;
-            let target = Path::new(&target);
+            let link = entry
+                .header()
+                .link_name()
+                .map_err(|e| format!("symlink target: {e}"))?
+                .ok_or("symlink without target")?;
+            let link = link.to_string_lossy().replace('\\', "/");
+            let target = Path::new(&link);
             if target.is_absolute()
-                || target.components().any(|c| {
-                    matches!(
-                        c,
-                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                    )
-                })
+                || target
+                    .components()
+                    .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
             {
-                return Err(format!("unsafe symlink target: {target:?}"));
+                return Err(format!("unsafe symlink target: {link:?}"));
             }
-            files.push((
-                relative.to_string_lossy().replace('\\', "/"),
-                format!("\0{}", target.display()).into_bytes(),
-            ));
+            files.push((relative, Entry::Symlink(link)));
             continue;
         }
         if kind == EntryType::Link {
@@ -181,10 +189,7 @@ fn read_data(bytes: &[u8], name: &str, app_id: &str) -> Result<Vec<(String, Vec<
                 .ok_or("hardlink to archive root")?
                 .to_string_lossy()
                 .replace('\\', "/");
-            files.push((
-                relative.to_string_lossy().replace('\\', "/"),
-                format!("\0{target}").into_bytes(),
-            ));
+            files.push((relative, Entry::Symlink(target)));
             continue;
         }
         return Err(format!("unsupported tar entry: {}", raw.display()));
@@ -206,6 +211,9 @@ mod tests {
             validate_relocate_path(Path::new("opt/apps/hello/../../etc/passwd"), "hello").is_err()
         );
         assert!(validate_relocate_path(Path::new("../hello/app.toml"), "hello").is_err());
+        assert!(
+            validate_relocate_path(Path::new("usr/apps/hello/../other/app.toml"), "hello").is_err()
+        );
     }
 
     #[test]
@@ -221,6 +229,29 @@ mod tests {
             .is_none());
         assert!(validate_relocate_path(Path::new("opt/apps/other/app.toml"), "hello").is_err());
     }
+
+    #[test]
+    fn usr_bundle_entries_are_relocated() {
+        assert_eq!(
+            validate_relocate_path(Path::new("./usr/apps/demo/app.toml"), "demo")
+                .unwrap()
+                .unwrap(),
+            Path::new("app.toml")
+        );
+        assert_eq!(
+            validate_relocate_path(Path::new("/usr/apps/demo/data/libapp.so"), "demo")
+                .unwrap()
+                .unwrap(),
+            Path::new("data/libapp.so")
+        );
+        assert_eq!(
+            validate_relocate_path(Path::new("usr/apps/demo"), "demo")
+                .unwrap()
+                .unwrap(),
+            Path::new("")
+        );
+        assert!(validate_relocate_path(Path::new("usr/apps/other/app.toml"), "demo").is_err());
+    }
 }
 
 pub fn field(control: &[u8], key: &str) -> Option<String> {
@@ -235,8 +266,8 @@ pub fn field(control: &[u8], key: &str) -> Option<String> {
     None
 }
 
-pub fn write_files(root: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    for (relative, contents) in files {
+pub fn write_files(root: &Path, files: &[(String, Entry)]) -> Result<(), String> {
+    for (relative, entry) in files {
         let target = root.join(relative);
         if !target.starts_with(root) {
             return Err(format!("path escapes staging: {relative}"));
@@ -244,12 +275,15 @@ pub fn write_files(root: &Path, files: &[(String, Vec<u8>)]) -> Result<(), Strin
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        if let Some(link) = contents.strip_prefix(b"\0") {
-            let link = String::from_utf8_lossy(link);
-            std::os::unix::fs::symlink(link.as_ref(), &target)
-                .map_err(|e| format!("symlink {}: {e}", target.display()))?;
-        } else {
-            fs::write(&target, contents).map_err(|e| format!("write {}: {e}", target.display()))?;
+        match entry {
+            Entry::Symlink(link) => {
+                std::os::unix::fs::symlink(link, &target)
+                    .map_err(|e| format!("symlink {}: {e}", target.display()))?;
+            }
+            Entry::File(contents) => {
+                fs::write(&target, contents)
+                    .map_err(|e| format!("write {}: {e}", target.display()))?;
+            }
         }
     }
     Ok(())

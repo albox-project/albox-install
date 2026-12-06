@@ -269,6 +269,154 @@ fn missing_dependency_is_refused_without_installing() {
     assert!(!fixture.data().join("albox-install/status").exists());
 }
 
+fn package_ipk_with_prefix(name: &str, version: &str, prefix: &str) -> Vec<u8> {
+    let manifest =
+        format!("name = \"{name}\"\nversion = \"{version}\"\ncommand = [\"/bin/true\"]\n")
+            .into_bytes();
+    let control = format!("Package: {name}\nVersion: {version}\nDepends: \n").into_bytes();
+    let control_tar = tar_bytes(&[("control", &control)]);
+    let data_tar = tar_bytes(&[(
+        format!("{prefix}/apps/{name}/app.toml").as_str(),
+        manifest.as_slice(),
+    )]);
+    ar_bytes(&control_tar, &data_tar)
+}
+
+fn package_ipk_with_binary(name: &str) -> Vec<u8> {
+    let manifest =
+        format!("name = \"{name}\"\nversion = \"1\"\ncommand = [\"/bin/true\"]\n").into_bytes();
+    let control = format!("Package: {name}\nVersion: 1\nDepends: \n").into_bytes();
+    let control_tar = tar_bytes(&[("control", &control)]);
+    let mut binary = vec![0, 0x7f, b'E', b'L', b'F'];
+    binary.resize(1024 * 1024 + 5, 0x5a);
+    let data_tar = tar_bytes(&[
+        (
+            format!("usr/apps/{name}/app.toml").as_str(),
+            manifest.as_slice(),
+        ),
+        (format!("usr/apps/{name}/data/libapp.so").as_str(), &binary),
+    ]);
+    ar_bytes(&control_tar, &data_tar)
+}
+
+#[test]
+fn usr_prefix_app_install_uses_data_prefix() {
+    let fixture = Fixture::new();
+    let ipk = fixture.root.join("demo_1.ipk");
+    fs::write(&ipk, package_ipk_with_prefix("demo", "1", "usr")).unwrap();
+    let output = fixture.run(&["install", ipk.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fixture.data().join("apps/demo/app.toml").is_file());
+    assert!(!fixture.data().join("usr/apps/demo").exists());
+    let list = fixture.run(&["list"]);
+    assert!(String::from_utf8_lossy(&list.stdout).contains("demo\t1"));
+    let info = fixture.run(&["info", "demo"]);
+    assert!(String::from_utf8_lossy(&info.stdout).contains("file: app.toml"));
+    let removed = fixture.run(&["remove", "demo"]);
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!fixture.data().join("apps/demo").exists());
+}
+
+#[test]
+fn nul_leading_binary_is_installed_byte_identical() {
+    let fixture = Fixture::new();
+    let ipk = fixture.root.join("binary-app_1.ipk");
+    fs::write(&ipk, package_ipk_with_binary("binary-app")).unwrap();
+    let output = fixture.run(&["install", ipk.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let installed = fixture.data().join("apps/binary-app/data/libapp.so");
+    let contents = fs::read(&installed).unwrap();
+    let mut expected = vec![0, 0x7f, b'E', b'L', b'F'];
+    expected.resize(1024 * 1024 + 5, 0x5a);
+    assert_eq!(contents, expected);
+    let digest = |data: &[u8]| -> String {
+        let mut child = Command::new("sha256sum")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(digest(&contents), digest(&expected));
+}
+
+fn symlink_ipk(name: &str) -> Vec<u8> {
+    let manifest =
+        format!("name = \"{name}\"\nversion = \"1\"\ncommand = [\"/bin/true\"]\n").into_bytes();
+    let control = format!("Package: {name}\nVersion: 1\nDepends: \n").into_bytes();
+    let control_tar = tar_bytes(&[("control", &control)]);
+    let link_target = "../../../../usr/share/flutter/3.50.1/release/data/icudtl.dat";
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut manifest_header = tar::Header::new_gnu();
+    manifest_header.set_size(manifest.len() as u64);
+    manifest_header.set_mode(0o644);
+    manifest_header.set_cksum();
+    builder
+        .append_data(
+            &mut manifest_header,
+            format!("opt/apps/{name}/app.toml"),
+            &manifest[..],
+        )
+        .unwrap();
+    let mut link_header = tar::Header::new_gnu();
+    link_header.set_size(0);
+    link_header.set_mode(0o777);
+    link_header.set_entry_type(tar::EntryType::Symlink);
+    link_header
+        .set_link_name(std::path::Path::new(link_target))
+        .unwrap();
+    link_header.set_cksum();
+    builder
+        .append_data(
+            &mut link_header,
+            format!("opt/apps/{name}/data/icudtl.dat"),
+            &b""[..],
+        )
+        .unwrap();
+    let data_tar = builder.into_inner().unwrap();
+    ar_bytes(&control_tar, &data_tar)
+}
+
+#[test]
+fn symlink_entries_use_header_link_target() {
+    let fixture = Fixture::new();
+    let ipk = fixture.root.join("symlink-app_1.ipk");
+    fs::write(&ipk, symlink_ipk("symlink-app")).unwrap();
+    let output = fixture.run(&["install", ipk.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let installed = fixture.data().join("apps/symlink-app/data/icudtl.dat");
+    assert_eq!(
+        fs::read_link(&installed).unwrap().to_string_lossy(),
+        "../../../../usr/share/flutter/3.50.1/release/data/icudtl.dat"
+    );
+    let staging = fixture.data().join("albox-install/staging");
+    assert_eq!(fs::read_dir(staging).unwrap().count(), 0);
+}
+
 #[test]
 fn staged_install_does_not_leave_staging_dirs() {
     let fixture = Fixture::new();
