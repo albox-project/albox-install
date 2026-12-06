@@ -1,0 +1,283 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use flate2::write::GzEncoder;
+use flate2::Compression;
+
+fn binary() -> String {
+    env!("CARGO_BIN_EXE_albox-install").to_string()
+}
+
+fn tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, contents) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, name, &contents[..])
+            .unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+fn ar_bytes_named(control: &[u8], data: &[u8], control_name: &[u8], data_name: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    {
+        let mut builder = ar::GnuBuilder::new(
+            &mut output,
+            vec![
+                b"debian-binary".to_vec(),
+                control_name.to_vec(),
+                data_name.to_vec(),
+            ],
+        );
+        builder
+            .append(
+                &ar::Header::new(b"debian-binary".to_vec(), 4),
+                &b"2.0\n"[..],
+            )
+            .unwrap();
+        builder
+            .append(
+                &ar::Header::new(control_name.to_vec(), control.len() as u64),
+                control,
+            )
+            .unwrap();
+        builder
+            .append(
+                &ar::Header::new(data_name.to_vec(), data.len() as u64),
+                data,
+            )
+            .unwrap();
+    }
+    output
+}
+
+fn ar_bytes(control: &[u8], data: &[u8]) -> Vec<u8> {
+    ar_bytes_named(control, data, b"control.tar", b"data.tar")
+}
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "albox-install-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = root.join("data");
+        fs::create_dir_all(data.join("apps")).unwrap();
+        fs::create_dir_all(root.join("base/var/lib/opkg")).unwrap();
+        fs::write(
+            root.join("base/var/lib/opkg/status"),
+            "Package: flutter-engine\nStatus: install ok installed\nVersion: 1\n\n",
+        )
+        .unwrap();
+        Self { root }
+    }
+
+    fn data(&self) -> PathBuf {
+        self.root.join("data")
+    }
+    fn status(&self) -> PathBuf {
+        self.root.join("base/var/lib/opkg/status")
+    }
+
+    fn run(&self, arguments: &[&str]) -> std::process::Output {
+        Command::new(binary())
+            .args(arguments)
+            .env("ALBOX_INSTALL_DATA", self.data())
+            .env("ALBOX_INSTALL_OPKG_STATUS", self.status())
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn hello_ipk(depends: &str) -> Vec<u8> {
+    let manifest = b"name = \"Flutter Hello\"\nversion = \"0.1.0\"\ncommand = [\"/usr/bin/flutter-runner\", \"-b\", \"/opt/apps/flutter-hello-sgc\"]\n";
+    let control =
+        format!("Package: flutter-hello-sgc\nVersion: 0.1.0\nDepends: {depends}\n").into_bytes();
+    let control_tar = tar_bytes(&[("control", &control)]);
+    let data_file = b"#!/bin/sh\nexit 0\n";
+    let data_tar = tar_bytes(&[
+        ("opt/apps/flutter-hello-sgc/app.toml", manifest),
+        ("opt/apps/flutter-hello-sgc/run.sh", data_file),
+    ]);
+    ar_bytes(&control_tar, &data_tar)
+}
+
+fn package_ipk(name: &str, version: &str, depends: &str) -> Vec<u8> {
+    let manifest =
+        format!("name = \"{name}\"\nversion = \"{version}\"\ncommand = [\"/bin/true\"]\n")
+            .into_bytes();
+    let control = format!("Package: {name}\nVersion: {version}\nDepends: {depends}\n").into_bytes();
+    let control_tar = tar_bytes(&[("control", &control)]);
+    let data_tar = tar_bytes(&[(
+        format!("opt/apps/{name}/app.toml").as_str(),
+        manifest.as_slice(),
+    )]);
+    ar_bytes(&control_tar, &data_tar)
+}
+
+#[test]
+fn generic_app_install_uses_package_name_for_bundle_path() {
+    let fixture = Fixture::new();
+    let ipk = fixture.root.join("other-app_2.3.ipk");
+    fs::write(&ipk, package_ipk("other-app", "2.3", "flutter-engine")).unwrap();
+    let output = fixture.run(&["install", ipk.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fixture.data().join("apps/other-app/app.toml").is_file());
+    assert!(!fixture.data().join("apps/flutter-hello-sgc").exists());
+    let info = fixture.run(&["info", "other-app"]);
+    assert!(String::from_utf8_lossy(&info.stdout).contains("Version: 2.3"));
+}
+
+#[test]
+fn dependency_from_user_database_is_accepted() {
+    let fixture = Fixture::new();
+    let base = fixture.root.join("base.ipk");
+    fs::write(&base, package_ipk("base-user", "1", "")).unwrap();
+    assert!(fixture
+        .run(&["install", base.to_str().unwrap()])
+        .status
+        .success());
+    let dependent = fixture.root.join("dependent.ipk");
+    fs::write(&dependent, package_ipk("dependent", "1", "base-user")).unwrap();
+    let output = fixture.run(&["install", dependent.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let refused = fixture.run(&["remove", "base-user"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("required by dependent"));
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    use std::io::Write;
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn gzip_members_install() {
+    let fixture = Fixture::new();
+    let manifest = b"name = \"Flutter Hello\"\nversion = \"0.1.0\"\ncommand = [\"/usr/bin/flutter-runner\", \"-b\", \"/opt/apps/flutter-hello-sgc\"]\n";
+    let control = b"Package: flutter-hello-sgc\nVersion: 0.1.0\nDepends: flutter-engine\n";
+    let archive_bytes = ar_bytes_named(
+        &gzip(&tar_bytes(&[("control", control)])),
+        &gzip(&tar_bytes(&[(
+            "opt/apps/flutter-hello-sgc/app.toml",
+            manifest,
+        )])),
+        b"control.tar.gz",
+        b"data.tar.gz",
+    );
+    let ipk = fixture.root.join("gzip.ipk");
+    fs::write(&ipk, archive_bytes).unwrap();
+    let output = fixture.run(&["install", ipk.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fixture
+        .data()
+        .join("apps/flutter-hello-sgc/app.toml")
+        .is_file());
+}
+
+#[test]
+fn install_lists_infos_and_removes() {
+    let fixture = Fixture::new();
+    let ipk = fixture.root.join("flutter-hello-sgc_0.1.0.ipk");
+    fs::write(&ipk, hello_ipk("flutter-engine")).unwrap();
+    let before = fs::read(fixture.status()).unwrap();
+
+    let output = fixture.run(&["install", ipk.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        before,
+        fs::read(fixture.status()).unwrap(),
+        "opkg status must remain untouched"
+    );
+
+    let app = fixture.data().join("apps/flutter-hello-sgc/app.toml");
+    assert!(app.is_file());
+    assert!(fixture.data().join("albox-install/status").is_file());
+    assert!(fixture
+        .data()
+        .join("albox-install/info/flutter-hello-sgc.list")
+        .is_file());
+
+    let output = fixture.run(&["list"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("flutter-hello-sgc\t0.1.0"));
+    let output = fixture.run(&["info", "flutter-hello-sgc"]);
+    assert!(output.status.success());
+    let info = String::from_utf8_lossy(&output.stdout);
+    assert!(info.contains("Package: flutter-hello-sgc") && info.contains("file: app.toml"));
+
+    let output = fixture.run(&["remove", "flutter-hello-sgc"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.data().join("apps/flutter-hello-sgc").exists());
+    assert!(!fixture
+        .data()
+        .join("albox-install/info/flutter-hello-sgc.list")
+        .exists());
+    assert_eq!(before, fs::read(fixture.status()).unwrap());
+}
+
+#[test]
+fn missing_dependency_is_refused_without_installing() {
+    let fixture = Fixture::new();
+    let ipk = fixture.root.join("flutter-hello-sgc_0.1.0.ipk");
+    fs::write(&ipk, hello_ipk("missing-lib")).unwrap();
+    let output = fixture.run(&["install", ipk.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("dependency missing-missing-lib"));
+    assert!(!fixture.data().join("apps/flutter-hello-sgc").exists());
+    assert!(!fixture.data().join("albox-install/status").exists());
+}
+
+#[test]
+fn staged_install_does_not_leave_staging_dirs() {
+    let fixture = Fixture::new();
+    let ipk = fixture.root.join("flutter-hello-sgc_0.1.0.ipk");
+    fs::write(&ipk, hello_ipk("flutter-engine")).unwrap();
+    assert!(fixture
+        .run(&["install", ipk.to_str().unwrap()])
+        .status
+        .success());
+    let staging = fixture.data().join("albox-install/staging");
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+}
