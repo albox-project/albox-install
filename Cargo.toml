@@ -12,6 +12,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 lzma-rs = "0.3"
 ruzstd = "0.7"
 libc = "0.2"
+toml = "0.8"
 
 [dev-dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

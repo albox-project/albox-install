@@ -469,3 +469,28 @@ fn only_the_executable_bit_is_kept() {
     assert_eq!(mode("app.toml"), 0o644);
     assert_eq!(mode(""), 0o755);
 }
+
+#[test]
+fn spawn_table_follows_installed_apps() {
+    let fixture = Fixture::new();
+    let install = |name: &str, bytes: Vec<u8>| {
+        let ipk = fixture.root.join(format!("{name}.ipk"));
+        fs::write(&ipk, bytes).unwrap();
+        let output = fixture.run(&["install", ipk.to_str().unwrap()]);
+        assert!(output.status.success(), "{output:?}");
+    };
+    let table = || fs::read_to_string(fixture.data().join("albox-install/spawn.table")).unwrap();
+    let demo = "com.albox.app.demo";
+    let line = "com.albox.app.demo\t/opt/apps/com.albox.app.demo/run\n";
+
+    install(
+        demo,
+        launchable_ipk(demo, demo, "/opt/apps/com.albox.app.demo/run"),
+    );
+    assert_eq!(table(), line);
+    // Installs, but the dispatcher could not start it.
+    install("older-app", package_ipk("older-app", "1", ""));
+    assert_eq!(table(), line);
+    assert!(fixture.run(&["remove", demo]).status.success());
+    assert_eq!(table(), "");
+}

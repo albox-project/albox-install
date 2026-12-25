@@ -1,6 +1,7 @@
 mod db;
 mod deps;
 mod ipk;
+mod table;
 
 use std::env;
 use std::ffi::CString;
@@ -131,6 +132,7 @@ fn cmd_install(paths: &Paths, archive_path: &Path) -> Result<(), String> {
     let files: Vec<String> = archive.data.iter().map(|(path, _)| path.clone()).collect();
     database.write_list(&name, &files)?;
     database.save()?;
+    table::write(&database, &paths.apps)?;
     let _ = fs::remove_dir_all(staging);
     println!("installed {name}");
     Ok(())
@@ -154,6 +156,7 @@ fn cmd_remove(paths: &Paths, name: &str) -> Result<(), String> {
     database.remove_list(name)?;
     database.packages.remove(name);
     database.save()?;
+    table::write(&database, &paths.apps)?;
     println!("removed {name}");
     Ok(())
 }
