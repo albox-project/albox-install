@@ -96,11 +96,16 @@ impl Fixture {
         self.root.join("base/var/lib/opkg/status")
     }
 
+    fn bus(&self) -> PathBuf {
+        self.root.join("bus.sock")
+    }
+
     fn run(&self, arguments: &[&str]) -> std::process::Output {
         Command::new(binary())
             .args(arguments)
             .env("ALBOX_INSTALL_DATA", self.data())
             .env("ALBOX_INSTALL_OPKG_STATUS", self.status())
+            .env("ALBOX_INSTALL_BUS", self.bus())
             .output()
             .unwrap()
     }
@@ -454,8 +459,8 @@ fn only_the_executable_bit_is_kept() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     let ipk = fixture.root.join("app.ipk");
-    let name = "com.albox.app.demo";
-    let command = "/opt/apps/com.albox.app.demo/run";
+    let name = "org.example.demo";
+    let command = "/opt/apps/org.example.demo/run";
     fs::write(&ipk, launchable_ipk(name, name, command)).unwrap();
     assert!(fixture
         .run(&["install", ipk.to_str().unwrap()])
@@ -480,12 +485,12 @@ fn spawn_table_follows_installed_apps() {
         assert!(output.status.success(), "{output:?}");
     };
     let table = || fs::read_to_string(fixture.data().join("albox-install/spawn.table")).unwrap();
-    let demo = "com.albox.app.demo";
-    let line = "com.albox.app.demo\t/opt/apps/com.albox.app.demo/run\n";
+    let demo = "org.example.demo";
+    let line = "org.example.demo\t/opt/apps/org.example.demo/run\n";
 
     install(
         demo,
-        launchable_ipk(demo, demo, "/opt/apps/com.albox.app.demo/run"),
+        launchable_ipk(demo, demo, "/opt/apps/org.example.demo/run"),
     );
     assert_eq!(table(), line);
     // Installs, but the dispatcher could not start it.
@@ -558,4 +563,119 @@ fn refused_and_interrupted_installs_leave_nothing_staged() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("already installed"));
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+}
+
+/// Answers `ops` like the broker and the dispatcher do, one connection each.
+/// Every request is recorded with whether the app's directory was there.
+fn dispatcher(
+    fixture: &Fixture,
+    app: &str,
+    answers: Vec<(&'static str, Result<serde_json::Value, &'static str>)>,
+) -> std::thread::JoinHandle<Vec<bool>> {
+    use albox_ipc::{recv_message, send_message, Deadline, Kind, Message, MAX_REPLY_LEN};
+    use std::time::Duration;
+
+    let listener = std::os::unix::net::UnixListener::bind(fixture.bus()).unwrap();
+    let app = fixture.data().join("apps").join(app);
+    std::thread::spawn(move || {
+        let wait = || Deadline::after(Duration::from_secs(5));
+        let mut present = Vec::new();
+        for (op, answer) in answers {
+            let (sock, _) = listener.accept().unwrap();
+            let hello = recv_message(&sock, MAX_REPLY_LEN, wait()).unwrap().message;
+            assert_eq!(
+                (hello.op.as_str(), &hello.payload["id"]),
+                ("hello", &"root".into())
+            );
+            let reply = Message::new(Kind::Reply, hello.id, "hello", serde_json::json!({}));
+            send_message(&sock, reply, MAX_REPLY_LEN, None, wait()).unwrap();
+
+            let request = recv_message(&sock, MAX_REPLY_LEN, wait()).unwrap().message;
+            assert_eq!(request.op, op);
+            present.push(app.exists());
+            let (kind, payload) = match answer {
+                Ok(payload) => (Kind::Reply, payload),
+                Err(code) => (
+                    Kind::Error,
+                    serde_json::json!({"code": code, "message": code}),
+                ),
+            };
+            let mut reply = Message::new(kind, request.id, op, payload);
+            reply.from = request.to;
+            send_message(&sock, reply, MAX_REPLY_LEN, None, wait()).unwrap();
+        }
+        present
+    })
+}
+
+#[test]
+fn running_app_is_closed_before_it_is_removed() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let demo = "org.example.demo";
+    let ipk = fixture.root.join("demo.ipk");
+    fs::write(&ipk, package_ipk(demo, "1", "")).unwrap();
+
+    let server = dispatcher(&fixture, demo, vec![("reload", Ok(json!({})))]);
+    let output = fixture.run(&["install", ipk.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(server.join().unwrap(), [true]);
+    fs::remove_file(fixture.bus()).unwrap();
+
+    // An app that cannot be closed stays installed.
+    let running = json!({"running": [demo]});
+    let server = dispatcher(
+        &fixture,
+        demo,
+        vec![("snapshot", Ok(running.clone())), ("stop", Err("refused"))],
+    );
+    assert!(!fixture.run(&["remove", demo]).status.success());
+    server.join().unwrap();
+    assert!(fixture.data().join("apps").join(demo).exists());
+    fs::remove_file(fixture.bus()).unwrap();
+
+    let server = dispatcher(
+        &fixture,
+        demo,
+        vec![
+            ("snapshot", Ok(running)),
+            ("stop", Ok(json!({"id": demo}))),
+            ("reload", Ok(json!({}))),
+        ],
+    );
+    let output = fixture.run(&["remove", demo]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(server.join().unwrap(), [true, true, false]);
+}
+
+#[test]
+fn removal_works_without_a_dispatcher() {
+    let fixture = Fixture::new();
+    let demo = "org.example.demo";
+    let ipk = fixture.root.join("demo.ipk");
+    fs::write(&ipk, package_ipk(demo, "1", "")).unwrap();
+    let install = || {
+        assert!(fixture
+            .run(&["install", ipk.to_str().unwrap()])
+            .status
+            .success())
+    };
+
+    install();
+    // The broker runs, the dispatcher does not.
+    let server = dispatcher(
+        &fixture,
+        demo,
+        vec![
+            ("snapshot", Err("target_unavailable")),
+            ("reload", Err("target_unavailable")),
+        ],
+    );
+    assert!(fixture.run(&["remove", demo]).status.success());
+    server.join().unwrap();
+
+    // Now the socket is there, but nobody listens.
+    install();
+    let output = fixture.run(&["remove", demo]);
+    assert!(output.status.success(), "{output:?}");
 }

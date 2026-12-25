@@ -1,3 +1,4 @@
+mod bus;
 mod db;
 mod deps;
 mod ipk;
@@ -19,6 +20,7 @@ struct Paths {
     apps: PathBuf,
     state: PathBuf,
     opkg_status: PathBuf,
+    bus: PathBuf,
 }
 
 impl Paths {
@@ -31,6 +33,10 @@ impl Paths {
             opkg_status: PathBuf::from(
                 env::var("ALBOX_INSTALL_OPKG_STATUS")
                     .unwrap_or_else(|_| "/var/lib/opkg/status".into()),
+            ),
+            bus: PathBuf::from(
+                env::var("ALBOX_INSTALL_BUS")
+                    .unwrap_or_else(|_| "/run/albox/ipc-broker.sock".into()),
             ),
             data,
         }
@@ -144,6 +150,7 @@ fn cmd_install(paths: &Paths, archive_path: &Path) -> Result<(), String> {
     database.write_list(&name, &files)?;
     database.save()?;
     table::write(&database, &paths.apps)?;
+    bus::apps_changed(&paths.bus);
     println!("installed {name}");
     Ok(())
 }
@@ -158,6 +165,7 @@ fn cmd_remove(paths: &Paths, name: &str) -> Result<(), String> {
     if !dependents.is_empty() {
         return Err(format!("package is required by {}", dependents.join(", ")));
     }
+    bus::stop_app(&paths.bus, name)?;
     let app = paths.apps.join(name);
     if app.exists() || app.is_symlink() {
         fs::remove_dir_all(&app).map_err(|e| format!("remove {}: {e}", app.display()))?;
@@ -167,6 +175,7 @@ fn cmd_remove(paths: &Paths, name: &str) -> Result<(), String> {
     database.packages.remove(name);
     database.save()?;
     table::write(&database, &paths.apps)?;
+    bus::apps_changed(&paths.bus);
     println!("removed {name}");
     Ok(())
 }
