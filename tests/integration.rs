@@ -14,7 +14,11 @@ fn tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
     for (name, contents) in entries {
         let mut header = tar::Header::new_gnu();
         header.set_size(contents.len() as u64);
-        header.set_mode(0o644);
+        header.set_mode(if name.ends_with("/run") {
+            0o4775
+        } else {
+            0o644
+        });
         header.set_cksum();
         builder
             .append_data(&mut header, name, &contents[..])
@@ -428,4 +432,40 @@ fn staged_install_does_not_leave_staging_dirs() {
         .success());
     let staging = fixture.data().join("albox-install/staging");
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+}
+
+fn launchable_ipk(name: &str, id: &str, command: &str) -> Vec<u8> {
+    let manifest =
+        format!("id = \"{id}\"\nname = \"App\"\nicon = \"icon.svg\"\ncommand = \"{command}\"\n");
+    let control = format!("Package: {name}\nVersion: 1\n").into_bytes();
+    let control_tar = tar_bytes(&[("control", &control)]);
+    let data_tar = tar_bytes(&[
+        (
+            format!("opt/apps/{name}/app.toml").as_str(),
+            manifest.as_bytes(),
+        ),
+        (format!("opt/apps/{name}/run").as_str(), b"\x7fELF"),
+    ]);
+    ar_bytes(&control_tar, &data_tar)
+}
+
+#[test]
+fn only_the_executable_bit_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let ipk = fixture.root.join("app.ipk");
+    let name = "com.albox.app.demo";
+    let command = "/opt/apps/com.albox.app.demo/run";
+    fs::write(&ipk, launchable_ipk(name, name, command)).unwrap();
+    assert!(fixture
+        .run(&["install", ipk.to_str().unwrap()])
+        .status
+        .success());
+    let mode = |file: &str| {
+        let path = fixture.data().join("apps").join(name).join(file);
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    };
+    assert_eq!(mode("run"), 0o755);
+    assert_eq!(mode("app.toml"), 0o644);
+    assert_eq!(mode(""), 0o755);
 }

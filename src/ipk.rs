@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -9,7 +10,7 @@ use tar::{Archive, EntryType};
 
 #[derive(Debug)]
 pub enum Entry {
-    File(Vec<u8>),
+    File { contents: Vec<u8>, executable: bool },
     Symlink(String),
 }
 
@@ -153,12 +154,22 @@ fn read_data(bytes: &[u8], name: &str, app_id: &str) -> Result<Vec<(String, Entr
         }
         let relative = relative.to_string_lossy().replace('\\', "/");
         if kind.is_file() {
+            let mode = entry
+                .header()
+                .mode()
+                .map_err(|e| format!("data mode: {e}"))?;
             let mut reader = entry;
             let mut contents = Vec::new();
             reader
                 .read_to_end(&mut contents)
                 .map_err(|e| format!("read data: {e}"))?;
-            files.push((relative, Entry::File(contents)));
+            files.push((
+                relative,
+                Entry::File {
+                    contents,
+                    executable: mode & 0o111 != 0,
+                },
+            ));
             continue;
         }
         if kind.is_symlink() {
@@ -280,9 +291,17 @@ pub fn write_files(root: &Path, files: &[(String, Entry)]) -> Result<(), String>
                 std::os::unix::fs::symlink(link, &target)
                     .map_err(|e| format!("symlink {}: {e}", target.display()))?;
             }
-            Entry::File(contents) => {
+            Entry::File {
+                contents,
+                executable,
+            } => {
                 fs::write(&target, contents)
                     .map_err(|e| format!("write {}: {e}", target.display()))?;
+                // Only the executable bit is taken from the archive: apps run as
+                // another user, and setuid or shared-writable files are refused.
+                let mode = if *executable { 0o755 } else { 0o644 };
+                fs::set_permissions(&target, fs::Permissions::from_mode(mode))
+                    .map_err(|e| format!("chmod {}: {e}", target.display()))?;
             }
         }
     }

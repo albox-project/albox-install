@@ -184,6 +184,8 @@ fn cmd_info(paths: &Paths, name: &str) -> Result<(), String> {
 }
 
 fn main() {
+    // Apps run as another user, so what is installed must be readable to all.
+    unsafe { libc::umask(0o022) };
     let mut args = env::args().skip(1);
     let command = args
         .next()
