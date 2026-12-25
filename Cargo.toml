@@ -15,4 +15,5 @@ libc = "0.2"
 toml = "0.8"
 
 [dev-dependencies]
+twox-hash = { version = "1.6", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

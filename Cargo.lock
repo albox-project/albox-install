@@ -19,6 +19,7 @@ dependencies = [
  "ruzstd",
  "tar",
  "toml",
+ "twox-hash",
 ]
 
 [[package]]

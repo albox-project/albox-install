@@ -80,6 +80,15 @@ fn staging_root(paths: &Paths) -> PathBuf {
     ))
 }
 
+/// Removes the staged files however the install ends.
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn cmd_install(paths: &Paths, archive_path: &Path) -> Result<(), String> {
     if !paths.data.is_dir() {
         return Err(format!("{} is not a directory", paths.data.display()));
@@ -92,6 +101,10 @@ fn cmd_install(paths: &Paths, archive_path: &Path) -> Result<(), String> {
     let version = ipk::field(&control, "Version").ok_or("Version field missing")?;
     if !valid_name(&name) {
         return Err(format!("invalid package name: {name}"));
+    }
+    let target = paths.apps.join(&name);
+    if target.exists() || target.is_symlink() {
+        return Err(format!("app already installed: {name}"));
     }
     let archive = ipk::extract(archive_path, &name)?;
     let depends: Vec<String> = ipk::field(&archive.control, "Depends")
@@ -106,17 +119,15 @@ fn cmd_install(paths: &Paths, archive_path: &Path) -> Result<(), String> {
         .unwrap_or_default();
     deps::check(&depends, &paths.opkg_status, &database)?;
 
-    let staging = staging_root(paths);
-    let app_stage = staging.join("apps").join(&name);
+    // We hold the lock, so anything here is left over from an interrupted install.
+    let _ = fs::remove_dir_all(paths.state.join("staging"));
+    let staging = Staging(staging_root(paths));
+    let app_stage = staging.0.join("apps").join(&name);
     fs::create_dir_all(&app_stage).map_err(|e| format!("create {}: {e}", app_stage.display()))?;
     ipk::write_files(&app_stage, &archive.data)?;
     db::sync_dir(&app_stage)?;
 
     fs::create_dir_all(&paths.apps).map_err(|e| format!("create {}: {e}", paths.apps.display()))?;
-    let target = paths.apps.join(&name);
-    if target.exists() || target.is_symlink() {
-        return Err(format!("app already installed: {name}"));
-    }
     fs::rename(&app_stage, &target)
         .map_err(|e| format!("rename app into {}: {e}", target.display()))?;
     db::sync_dir(&paths.apps)?;
@@ -133,7 +144,6 @@ fn cmd_install(paths: &Paths, archive_path: &Path) -> Result<(), String> {
     database.write_list(&name, &files)?;
     database.save()?;
     table::write(&database, &paths.apps)?;
-    let _ = fs::remove_dir_all(staging);
     println!("installed {name}");
     Ok(())
 }

@@ -494,3 +494,68 @@ fn spawn_table_follows_installed_apps() {
     assert!(fixture.run(&["remove", demo]).status.success());
     assert_eq!(table(), "");
 }
+
+/// A zstd frame of raw blocks, with the content checksum at the end.
+fn zstd(bytes: &[u8]) -> Vec<u8> {
+    use std::hash::Hasher;
+    let mut out = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa4];
+    out.extend((bytes.len() as u32).to_le_bytes());
+    let blocks: Vec<_> = bytes.chunks(64 * 1024).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        let header = (block.len() as u32) << 3 | u32::from(i + 1 == blocks.len());
+        out.extend(&header.to_le_bytes()[..3]);
+        out.extend(*block);
+    }
+    let mut hash = twox_hash::XxHash64::with_seed(0);
+    hash.write(bytes);
+    out.extend((hash.finish() as u32).to_le_bytes());
+    out
+}
+
+#[test]
+fn damaged_zstd_member_is_refused() {
+    let fixture = Fixture::new();
+    let control = tar_bytes(&[("control", b"Package: demo\nVersion: 1\n")]);
+    let data = tar_bytes(&[
+        ("opt/apps/demo/app.toml", b"name = \"demo\"\n"),
+        ("opt/apps/demo/run", &[7u8; 5000]),
+    ]);
+    let good = zstd(&data);
+    let mut flipped = good.clone();
+    // Inside the contents of `run`, so that the tar itself stays valid.
+    let position = flipped.len() - 4000;
+    flipped[position] ^= 1;
+    let mut trailing = good.clone();
+    trailing.push(0);
+
+    let ipk = fixture.root.join("demo.ipk");
+    let mut install = |member: &[u8]| {
+        let bytes = ar_bytes_named(&zstd(&control), member, b"control.tar.zst", b"data.tar.zst");
+        fs::write(&ipk, bytes).unwrap();
+        fixture.run(&["install", ipk.to_str().unwrap()])
+    };
+    for bad in [&flipped, &trailing, &good[..good.len() - 2].to_vec()] {
+        let output = install(bad);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!fixture.data().join("apps/demo").exists());
+    }
+    let output = install(&good);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn refused_and_interrupted_installs_leave_nothing_staged() {
+    let fixture = Fixture::new();
+    let staging = fixture.data().join("albox-install/staging");
+    let ipk = fixture.root.join("demo.ipk");
+    fs::write(&ipk, package_ipk("demo", "1", "")).unwrap();
+    fs::create_dir_all(staging.join("1.2/apps/demo")).unwrap();
+    let install = || fixture.run(&["install", ipk.to_str().unwrap()]);
+
+    assert!(install().status.success());
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    let refused = install();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("already installed"));
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+}

@@ -72,6 +72,16 @@ fn decoder<'a>(bytes: &'a [u8], name: &str) -> Result<Box<dyn Read + 'a>, String
         decoder
             .read_to_end(&mut output)
             .map_err(|e| format!("zstd decompress: {e}"))?;
+        // The decoder reads the checksum but leaves the comparison to us.
+        let frame = &decoder.decoder;
+        if let Some(expected) = frame.get_checksum_from_data() {
+            if frame.get_calculated_checksum() != Some(expected) {
+                return Err(format!("{name} is damaged: checksum mismatch"));
+            }
+        }
+        if decoder.get_ref().position() != bytes.len() as u64 {
+            return Err(format!("{name} has data after the zstd frame"));
+        }
         Ok(Box::new(Cursor::new(output)))
     } else {
         Ok(Box::new(Cursor::new(bytes)))
