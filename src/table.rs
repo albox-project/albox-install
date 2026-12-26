@@ -11,26 +11,30 @@ use crate::db::{sync_dir, Database};
 /// Where the data partition's `apps` directory is mounted on the target.
 const APPS_ROOT: &str = "/opt/apps";
 
-/// `id TAB command` of one app, or why it cannot be started by the dispatcher.
+/// `id TAB program [TAB argument]...` of one app, or why it cannot be started by the dispatcher.
 fn entry(manifest: &str, name: &str) -> Result<String, String> {
     let manifest: toml::Table =
         toml::from_str(manifest).map_err(|e| format!("invalid app.toml: {e}"))?;
-    let text = |key: &str| manifest.get(key).and_then(toml::Value::as_str);
-    if text("id") != Some(name) {
+    if manifest.get("id").and_then(toml::Value::as_str) != Some(name) {
         return Err("app.toml id is not the package name".into());
     }
-    let command = text("command").ok_or("app.toml command is not a path")?;
-    let inside = command
+    let command: Vec<&str> = manifest
+        .get("command")
+        .and_then(toml::Value::as_array)
+        .and_then(|command| command.iter().map(toml::Value::as_str).collect())
+        .ok_or("app.toml command is not a list of strings")?;
+    if command.iter().any(|arg| arg.chars().any(char::is_control)) {
+        return Err("control character in app.toml command".into());
+    }
+    let program = command.first().ok_or("app.toml command is empty")?;
+    let inside = program
         .strip_prefix(APPS_ROOT)
         .and_then(|rest| rest.strip_prefix('/'))
         .and_then(|rest| rest.strip_prefix(name))
         .and_then(|rest| rest.strip_prefix('/'));
     match inside {
-        Some(rest)
-            if !rest.chars().any(char::is_control)
-                && rest.split('/').all(|part| !matches!(part, "" | "." | "..")) =>
-        {
-            Ok(format!("{name}\t{command}\n"))
+        Some(rest) if rest.split('/').all(|part| !matches!(part, "" | "." | "..")) => {
+            Ok(format!("{name}\t{}\n", command.join("\t")))
         }
         _ => Err(format!("app.toml command is not in {APPS_ROOT}/{name}")),
     }
@@ -74,7 +78,10 @@ mod tests {
     #[test]
     fn only_commands_inside_the_bundle_are_listed() {
         let check = |id: &str, command: &str| {
-            entry(&format!("id = \"{id}\"\ncommand = \"{command}\"\n"), "app")
+            entry(
+                &format!("id = \"{id}\"\ncommand = [\"{command}\"]\n"),
+                "app",
+            )
         };
         assert_eq!(
             check("app", "/opt/apps/app/bin/run").unwrap(),
@@ -93,6 +100,22 @@ mod tests {
         ] {
             assert!(check("app", command).is_err(), "{command}");
         }
-        assert!(entry("id = \"app\"\ncommand = [\"/opt/apps/app/run\"]\n", "app").is_err());
+    }
+
+    #[test]
+    fn arguments_follow_the_program() {
+        let check = |command: &str| entry(&format!("id = 'app'\ncommand = {command}\n"), "app");
+        assert_eq!(
+            check("['/opt/apps/app/run', '-a', 'b c', '']").unwrap(),
+            "app\t/opt/apps/app/run\t-a\tb c\t\n"
+        );
+        for command in [
+            "'/opt/apps/app/run'",
+            "[]",
+            "['/opt/apps/app/run', 1]",
+            "['/opt/apps/app/run', \"a\\nb\"]",
+        ] {
+            assert!(check(command).is_err(), "{command}");
+        }
     }
 }

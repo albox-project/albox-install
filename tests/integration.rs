@@ -441,7 +441,7 @@ fn staged_install_does_not_leave_staging_dirs() {
 
 fn launchable_ipk(name: &str, id: &str, command: &str) -> Vec<u8> {
     let manifest =
-        format!("id = \"{id}\"\nname = \"App\"\nicon = \"icon.svg\"\ncommand = \"{command}\"\n");
+        format!("id = \"{id}\"\nname = \"App\"\nicon = \"icon.svg\"\ncommand = [\"{command}\"]\n");
     let control = format!("Package: {name}\nVersion: 1\n").into_bytes();
     let control_tar = tar_bytes(&[("control", &control)]);
     let data_tar = tar_bytes(&[
