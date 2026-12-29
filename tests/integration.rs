@@ -100,14 +100,31 @@ impl Fixture {
         self.root.join("bus.sock")
     }
 
-    fn run(&self, arguments: &[&str]) -> std::process::Output {
-        Command::new(binary())
+    fn run_with_broker_uid(
+        &self,
+        arguments: &[&str],
+        broker_uid: Option<&str>,
+    ) -> std::process::Output {
+        let mut command = Command::new(binary());
+        command
             .args(arguments)
             .env("ALBOX_INSTALL_DATA", self.data())
             .env("ALBOX_INSTALL_OPKG_STATUS", self.status())
-            .env("ALBOX_INSTALL_BUS", self.bus())
-            .output()
-            .unwrap()
+            .env("ALBOX_INSTALL_BUS", self.bus());
+        match broker_uid {
+            Some(uid) => {
+                command.env("ALBOX_INSTALL_BROKER_UID", uid);
+            }
+            None => {
+                command.env_remove("ALBOX_INSTALL_BROKER_UID");
+            }
+        }
+        command.output().unwrap()
+    }
+
+    fn run(&self, arguments: &[&str]) -> std::process::Output {
+        let uid = unsafe { libc::geteuid() }.to_string();
+        self.run_with_broker_uid(arguments, Some(&uid))
     }
 }
 
@@ -678,4 +695,96 @@ fn removal_works_without_a_dispatcher() {
     install();
     let output = fixture.run(&["remove", demo]);
     assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn wrong_broker_uid_fails_closed() {
+    let fixture = Fixture::new();
+    let demo = "org.example.demo";
+    let ipk = fixture.root.join("demo.ipk");
+    fs::write(&ipk, package_ipk(demo, "1", "")).unwrap();
+    assert!(fixture
+        .run(&["install", ipk.to_str().unwrap()])
+        .status
+        .success());
+
+    let _listener = std::os::unix::net::UnixListener::bind(fixture.bus()).unwrap();
+    let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1).to_string();
+
+    let output = fixture.run_with_broker_uid(&["remove", demo], Some(&wrong_uid));
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unexpected peer uid"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(fixture.data().join("apps").join(demo).exists());
+
+    let other = "org.example.other";
+    let other_ipk = fixture.root.join("other.ipk");
+    fs::write(&other_ipk, package_ipk(other, "1", "")).unwrap();
+    let output =
+        fixture.run_with_broker_uid(&["install", other_ipk.to_str().unwrap()], Some(&wrong_uid));
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unexpected peer uid"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn unset_broker_uid_env_fails_closed() {
+    let fixture = Fixture::new();
+    let demo = "org.example.demo";
+    let ipk = fixture.root.join("demo.ipk");
+    fs::write(&ipk, package_ipk(demo, "1", "")).unwrap();
+    assert!(fixture
+        .run(&["install", ipk.to_str().unwrap()])
+        .status
+        .success());
+
+    let _listener = std::os::unix::net::UnixListener::bind(fixture.bus()).unwrap();
+
+    let output = fixture.run_with_broker_uid(&["remove", demo], None);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(fixture.data().join("apps").join(demo).exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("/etc/albox-ipc-broker/broker-uid")
+            || stderr.contains("unexpected peer uid"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn invalid_broker_uid_env_is_refused() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = Fixture::new();
+    for val in ["", "abc", "+1", "-1", "4294967296"] {
+        let output = fixture.run_with_broker_uid(&["list"], Some(val));
+        assert!(!output.status.success(), "expected failure for {val:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid ALBOX_INSTALL_BROKER_UID"),
+            "unexpected stderr for {val:?}: {stderr}"
+        );
+    }
+
+    let output = Command::new(binary())
+        .args(["list"])
+        .env("ALBOX_INSTALL_DATA", fixture.data())
+        .env("ALBOX_INSTALL_OPKG_STATUS", fixture.status())
+        .env("ALBOX_INSTALL_BUS", fixture.bus())
+        .env("ALBOX_INSTALL_BROKER_UID", OsStr::from_bytes(b"\xff"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "expected failure for non-UTF-8");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid ALBOX_INSTALL_BROKER_UID"),
+        "unexpected stderr for non-UTF-8: {stderr}"
+    );
 }

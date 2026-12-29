@@ -21,13 +21,30 @@ struct Paths {
     state: PathBuf,
     opkg_status: PathBuf,
     bus: PathBuf,
+    broker_uid: Option<u32>,
+}
+
+fn parse_broker_uid(raw: Option<&std::ffi::OsStr>) -> Result<Option<u32>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let s = raw
+        .to_str()
+        .ok_or_else(|| "invalid ALBOX_INSTALL_BROKER_UID: not valid UTF-8".to_string())?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid ALBOX_INSTALL_BROKER_UID: {s:?}"));
+    }
+    s.parse::<u32>()
+        .map(Some)
+        .map_err(|e| format!("invalid ALBOX_INSTALL_BROKER_UID: {e}"))
 }
 
 impl Paths {
-    fn from_env() -> Self {
+    fn from_env() -> Result<Self, String> {
         let data =
             PathBuf::from(env::var("ALBOX_INSTALL_DATA").unwrap_or_else(|_| "/mnt/data".into()));
-        Self {
+        let broker_uid = parse_broker_uid(env::var_os("ALBOX_INSTALL_BROKER_UID").as_deref())?;
+        Ok(Self {
             apps: data.join("apps"),
             state: data.join("albox-install"),
             opkg_status: PathBuf::from(
@@ -39,7 +56,8 @@ impl Paths {
                     .unwrap_or_else(|_| "/run/albox/ipc-broker.sock".into()),
             ),
             data,
-        }
+            broker_uid,
+        })
     }
 }
 
@@ -150,7 +168,7 @@ fn cmd_install(paths: &Paths, archive_path: &Path) -> Result<(), String> {
     database.write_list(&name, &files)?;
     database.save()?;
     table::write(&database, &paths.apps)?;
-    bus::apps_changed(&paths.bus);
+    bus::apps_changed(&paths.bus, paths.broker_uid);
     println!("installed {name}");
     Ok(())
 }
@@ -165,7 +183,7 @@ fn cmd_remove(paths: &Paths, name: &str) -> Result<(), String> {
     if !dependents.is_empty() {
         return Err(format!("package is required by {}", dependents.join(", ")));
     }
-    bus::stop_app(&paths.bus, name)?;
+    bus::stop_app(&paths.bus, paths.broker_uid, name)?;
     let app = paths.apps.join(name);
     if app.exists() || app.is_symlink() {
         fs::remove_dir_all(&app).map_err(|e| format!("remove {}: {e}", app.display()))?;
@@ -175,7 +193,7 @@ fn cmd_remove(paths: &Paths, name: &str) -> Result<(), String> {
     database.packages.remove(name);
     database.save()?;
     table::write(&database, &paths.apps)?;
-    bus::apps_changed(&paths.bus);
+    bus::apps_changed(&paths.bus, paths.broker_uid);
     println!("removed {name}");
     Ok(())
 }
@@ -212,7 +230,7 @@ fn main() {
     let command = args
         .next()
         .unwrap_or_else(|| fail("usage: albox-install <install|remove|list|info> [arg]"));
-    let paths = Paths::from_env();
+    let paths = Paths::from_env().unwrap_or_else(|error| fail(&error));
     let result = match command.as_str() {
         "install" => {
             let archive = args
