@@ -551,7 +551,7 @@ fn damaged_zstd_member_is_refused() {
     trailing.push(0);
 
     let ipk = fixture.root.join("demo.ipk");
-    let mut install = |member: &[u8]| {
+    let install = |member: &[u8]| {
         let bytes = ar_bytes_named(&zstd(&control), member, b"control.tar.zst", b"data.tar.zst");
         fs::write(&ipk, bytes).unwrap();
         fixture.run(&["install", ipk.to_str().unwrap()])

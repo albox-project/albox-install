@@ -31,7 +31,7 @@ fn members(path: &Path) -> Result<(Vec<u8>, String, Vec<u8>, String), String> {
         entry
             .read_to_end(&mut bytes)
             .map_err(|e| format!("read ar member: {e}"))?;
-        let name = String::from_utf8_lossy(&entry.header().identifier())
+        let name = String::from_utf8_lossy(entry.header().identifier())
             .trim_end()
             .to_string();
         if name.starts_with("control.tar") {
@@ -221,6 +221,49 @@ fn read_data(bytes: &[u8], name: &str, app_id: &str) -> Result<Vec<(String, Entr
     Ok(files)
 }
 
+pub fn field(control: &[u8], key: &str) -> Option<String> {
+    let control = String::from_utf8_lossy(control);
+    for line in control.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case(key) {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn write_files(root: &Path, files: &[(String, Entry)]) -> Result<(), String> {
+    for (relative, entry) in files {
+        let target = root.join(relative);
+        if !target.starts_with(root) {
+            return Err(format!("path escapes staging: {relative}"));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        match entry {
+            Entry::Symlink(link) => {
+                std::os::unix::fs::symlink(link, &target)
+                    .map_err(|e| format!("symlink {}: {e}", target.display()))?;
+            }
+            Entry::File {
+                contents,
+                executable,
+            } => {
+                fs::write(&target, contents)
+                    .map_err(|e| format!("write {}: {e}", target.display()))?;
+                // Only the executable bit is taken from the archive: apps run as
+                // another user, and setuid or shared-writable files are refused.
+                let mode = if *executable { 0o755 } else { 0o644 };
+                fs::set_permissions(&target, fs::Permissions::from_mode(mode))
+                    .map_err(|e| format!("chmod {}: {e}", target.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::validate_relocate_path;
@@ -273,47 +316,4 @@ mod tests {
         );
         assert!(validate_relocate_path(Path::new("usr/apps/other/app.toml"), "demo").is_err());
     }
-}
-
-pub fn field(control: &[u8], key: &str) -> Option<String> {
-    let control = String::from_utf8_lossy(control);
-    for line in control.lines() {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case(key) {
-                return Some(value.trim().to_string());
-            }
-        }
-    }
-    None
-}
-
-pub fn write_files(root: &Path, files: &[(String, Entry)]) -> Result<(), String> {
-    for (relative, entry) in files {
-        let target = root.join(relative);
-        if !target.starts_with(root) {
-            return Err(format!("path escapes staging: {relative}"));
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
-        match entry {
-            Entry::Symlink(link) => {
-                std::os::unix::fs::symlink(link, &target)
-                    .map_err(|e| format!("symlink {}: {e}", target.display()))?;
-            }
-            Entry::File {
-                contents,
-                executable,
-            } => {
-                fs::write(&target, contents)
-                    .map_err(|e| format!("write {}: {e}", target.display()))?;
-                // Only the executable bit is taken from the archive: apps run as
-                // another user, and setuid or shared-writable files are refused.
-                let mode = if *executable { 0o755 } else { 0o644 };
-                fs::set_permissions(&target, fs::Permissions::from_mode(mode))
-                    .map_err(|e| format!("chmod {}: {e}", target.display()))?;
-            }
-        }
-    }
-    Ok(())
 }
