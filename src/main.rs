@@ -259,3 +259,5 @@ fn main() {
     let mut stdout = std::io::stdout();
     let _ = stdout.flush();
 }
+
+fn   zz_probe( ) {   }
