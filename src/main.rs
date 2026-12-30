@@ -68,7 +68,7 @@ fn check_space(path: &Path) -> Result<(), String> {
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
         return Err(format!("cannot statvfs {}", path.display()));
     }
-    let bytes = u64::from(stat.f_bavail) * u64::from(stat.f_frsize);
+    let bytes = stat.f_bavail * stat.f_frsize;
     if bytes < 16 * 1024 * 1024 {
         return Err(format!(
             "only {bytes} free bytes on {} (need 16777216)",
